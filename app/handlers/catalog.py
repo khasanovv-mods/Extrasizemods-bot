@@ -173,10 +173,10 @@ async def product_card(callback: CallbackQuery) -> None:
         await callback.answer("Товар недоступен", show_alert=True)
         return
 
-    description = escape(product["description"]) or "Без описания"
+    description = escape(product["description"]).strip() or "Без описания"
     text = (
         f"{e('gem')} <b>{escape(product['title'])}</b>\n\n"
-        f"{description}\n\n"
+        f"<blockquote>{description}</blockquote>\n\n"
         f"{e('coin')} Цена: <b>{fmt_money(product['price'])}</b>"
     )
     if product["requires_note"]:
