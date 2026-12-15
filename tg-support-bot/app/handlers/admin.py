@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 
 from aiogram import F, Router
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramForbiddenError,
+    TelegramRetryAfter,
+)
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import (
@@ -33,7 +39,8 @@ from app.keyboards import (
     main_menu,
 )
 from app.sender import edit, send
-from app.states import AdminReply, ProductCreate, PromoCreate
+from app.services.payments import payments
+from app.states import AdminReply, BroadcastSG, ProductCreate, PromoCreate
 from app.utils import (
     escape,
     fmt_date,
@@ -969,3 +976,198 @@ async def order_done(callback: CallbackQuery) -> None:
             "Заказ отмечен выполненным, но пользователь заблокировал бота.",
             show_alert=True,
         )
+
+
+# ── подтверждение оплаты коллекционным подарком ────────────────
+
+
+@router.callback_query(F.data.startswith("gift_ok:"))
+async def gift_approve(callback: CallbackQuery) -> None:
+    if not await _guard(callback):
+        return
+    try:
+        payment_id = int((callback.data or "").split(":", 1)[1])
+    except (IndexError, ValueError):
+        await callback.answer("Счёт не найден", show_alert=True)
+        return
+
+    ok, payment = await payments.confirm_payment(callback.bot, payment_id)
+    if not ok or not payment:
+        await callback.answer("Счёт уже обработан или не найден.", show_alert=True)
+        return
+
+    admin_name = (
+        username_of(callback.from_user.username)
+        if callback.from_user.username
+        else escape(callback.from_user.full_name)
+    )
+    if callback.message:
+        current_html = callback.message.html_text or ""
+        await edit(
+            callback.message,
+            f"{current_html}\n\n{e('check')} <b>Оплата подарком подтверждена</b> ({admin_name})",
+            reply_markup=None,
+        )
+    await callback.answer("Оплата подарком подтверждена!")
+
+
+@router.callback_query(F.data.startswith("gift_no:"))
+async def gift_decline(callback: CallbackQuery) -> None:
+    if not await _guard(callback):
+        return
+    try:
+        payment_id = int((callback.data or "").split(":", 1)[1])
+    except (IndexError, ValueError):
+        await callback.answer("Счёт не найден", show_alert=True)
+        return
+
+    ok, payment = await payments.cancel_payment(callback.bot, payment_id)
+    if not ok or not payment:
+        await callback.answer("Счёт уже обработан или не найден.", show_alert=True)
+        return
+
+    admin_name = (
+        username_of(callback.from_user.username)
+        if callback.from_user.username
+        else escape(callback.from_user.full_name)
+    )
+    await send(
+        callback.bot,
+        payment["user_id"],
+        f"{e('forbidden')} <b>Оплата подарком по счёту #{payment_id} отклонена.</b>\n\n"
+        f"Если это ошибка — нажмите «Задать вопрос», чтобы связаться с администрацией.",
+    )
+    if callback.message:
+        current_html = callback.message.html_text or ""
+        await edit(
+            callback.message,
+            f"{current_html}\n\n{e('forbidden')} <b>Отклонено</b> ({admin_name})",
+            reply_markup=None,
+        )
+    await callback.answer("Заявка отклонена")
+
+
+# ── рассылка всем пользователям ────────────────────────────────
+
+
+@router.callback_query(F.data == "admin:broadcast")
+async def broadcast_start(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await _guard(callback):
+        return
+    total = await db.count_users()
+    await state.set_state(BroadcastSG.content)
+    await send(
+        callback.bot,
+        callback.message.chat.id,
+        f"{e('plane')} <b>Рассылка всем пользователям</b>\n\n"
+        f"Получателей в базе: <b>{total}</b>\n\n"
+        f"Отправьте сообщение, которое бот разошлёт всем от своего имени "
+        f"(поддерживается текст с форматированием, фото, видео, файлы, GIF, аудио и т.д.).",
+        reply_markup=cancel_reply_kb(),
+    )
+    await callback.answer()
+
+
+@router.message(BroadcastSG.content)
+async def broadcast_content_received(message: Message, state: FSMContext) -> None:
+    if not config.is_admin(message.from_user.id):
+        await state.clear()
+        return
+
+    total = await db.count_users()
+    await state.update_data(
+        bcast_chat_id=message.chat.id,
+        bcast_message_id=message.message_id,
+    )
+    await state.set_state(BroadcastSG.confirm)
+    await send(
+        message.bot,
+        message.chat.id,
+        f"{e('bell')} <b>Подтверждение рассылки</b>\n\n"
+        f"Сообщение выше будет отправлено от имени бота всем пользователям (<b>{total}</b> чел.).\n"
+        f"Запустить рассылку?",
+        reply_markup=inline(
+            [
+                ibtn(
+                    f"Отправить всем ({total})",
+                    icon="plane",
+                    style=STYLE_SUCCESS,
+                    callback_data="bcast:send",
+                )
+            ],
+            [
+                ibtn(
+                    "Отмена",
+                    icon="forbidden",
+                    style=STYLE_DANGER,
+                    callback_data="cancel",
+                )
+            ],
+        ),
+    )
+
+
+@router.callback_query(BroadcastSG.confirm, F.data == "bcast:send")
+async def broadcast_confirm_send(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await _guard(callback):
+        return
+
+    data = await state.get_data()
+    src_chat_id = data.get("bcast_chat_id")
+    src_message_id = data.get("bcast_message_id")
+    await state.clear()
+
+    if not src_chat_id or not src_message_id:
+        await callback.answer("Сообщение для рассылки не найдено.", show_alert=True)
+        return
+
+    user_ids = await db.list_all_user_ids()
+    await edit(
+        callback.message,
+        f"{e('clock')} <b>Рассылка запущена…</b>\n"
+        f"Всего получателей: <b>{len(user_ids)}</b>",
+        reply_markup=None,
+    )
+    await callback.answer("Рассылка запущена")
+
+    sent = 0
+    blocked = 0
+    failed = 0
+
+    for uid in user_ids:
+        try:
+            await callback.bot.copy_message(
+                chat_id=uid,
+                from_chat_id=src_chat_id,
+                message_id=src_message_id,
+            )
+            sent += 1
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(float(exc.retry_after) + 0.5)
+            try:
+                await callback.bot.copy_message(
+                    chat_id=uid,
+                    from_chat_id=src_chat_id,
+                    message_id=src_message_id,
+                )
+                sent += 1
+            except TelegramForbiddenError:
+                blocked += 1
+            except TelegramAPIError:
+                failed += 1
+        except TelegramForbiddenError:
+            blocked += 1
+        except TelegramAPIError as exc:
+            log.warning("Рассылка пользователю %s не удалась: %s", uid, exc)
+            failed += 1
+        await asyncio.sleep(0.05)
+
+    await send(
+        callback.bot,
+        callback.message.chat.id,
+        f"{e('check')} <b>Рассылка завершена!</b>\n\n"
+        f"{e('plane')} Доставлено: <b>{sent}</b>\n"
+        f"{e('forbidden')} Заблокировали бота: <b>{blocked}</b>\n"
+        f"{e('exclaim')} Ошибок: <b>{failed}</b>",
+        reply_markup=_admin_menu(),
+    )
