@@ -40,3 +40,8 @@ class ProductCreate(StatesGroup):
 
 class ReviewSG(StatesGroup):
     text = State()
+
+
+class BroadcastSG(StatesGroup):
+    content = State()
+    confirm = State()
