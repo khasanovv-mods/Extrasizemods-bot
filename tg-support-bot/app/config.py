@@ -27,6 +27,17 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = float(raw.strip().replace(",", ".").replace(" ", ""))
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
 def _parse_admin_ids(raw: str) -> frozenset[int]:
     result: set[int] = set()
     for chunk in raw.replace(";", ",").replace("\n", ",").replace(" ", ",").split(","):
@@ -64,6 +75,8 @@ class Config:
     yookassa_secret_key: str = os.getenv("YOOKASSA_SECRET_KEY", "").strip()
     return_url: str = os.getenv("RETURN_URL", "https://t.me").strip()
     topup_max_kopecks: int = _env_int("TOPUP_MAX_RUB", 10000) * 100
+    stars_rub_rate: float = _env_float("STARS_RUB_RATE", 2.0)
+    gift_recipient: str = os.getenv("GIFT_RECIPIENT", "").strip()
     premium_emoji: bool = _env_bool("PREMIUM_EMOJI", True)
     tz_offset: int = _env_int("TZ_OFFSET", 3)
     reviews_channel: int | str | None = field(
