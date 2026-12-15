@@ -7,14 +7,17 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    PreCheckoutQuery,
 )
 
+from app import notifier
 from app.config import config
 from app.db import db
 from app.emoji import e
 from app.keyboards import (
     BTN_CATALOG,
     BTN_CATALOG_OLD,
+    STYLE_DANGER,
     STYLE_PRIMARY,
     STYLE_SUCCESS,
     cancel_reply_kb,
@@ -25,7 +28,16 @@ from app.keyboards import (
 from app.sender import edit, send
 from app.services.payments import payments
 from app.states import OrderNote
-from app.utils import apply_discount, escape, fmt_money, truncate
+from app.utils import (
+    apply_discount,
+    escape,
+    fmt_dt,
+    fmt_money,
+    now_iso,
+    truncate,
+    user_mention,
+    username_of,
+)
 
 router = Router(name="catalog")
 
@@ -82,12 +94,13 @@ async def _checkout_view(
     user = await db.get_user(user_id) or await db.upsert_user(user_id, None, None)
     discount = int(user.get("discount_percent") or 0)
     amount = apply_discount(int(product["price"]), discount)
+    stars = payments.rub_kopecks_to_stars(amount)
 
     lines = [
         f"{e('laptop')} <b>Оформление заказа</b>",
         "",
         f"{e('folder')} Товар: <b>{escape(product['title'])}</b>",
-        f"{e('coin')} К оплате: <b>{fmt_money(amount)}</b>",
+        f"{e('coin')} К оплате: <b>{fmt_money(amount)}</b> (или <b>{stars} ⭐</b>)",
     ]
     if discount:
         saved = int(product["price"]) - amount
@@ -111,7 +124,23 @@ async def _checkout_view(
                 style=STYLE_SUCCESS,
                 callback_data=f"paycard:{product['id']}",
             )
-        ]
+        ],
+        [
+            ibtn(
+                f"Telegram Stars · {stars} ⭐",
+                icon="star",
+                style=STYLE_PRIMARY,
+                callback_data=f"paystars:{product['id']}",
+            )
+        ],
+        [
+            ibtn(
+                "Оплатить подарком (коллекционным)",
+                icon="balloon",
+                style=STYLE_PRIMARY,
+                callback_data=f"paygift:{product['id']}",
+            )
+        ],
     ]
     if int(user.get("balance") or 0) >= amount:
         rows.append(
@@ -340,6 +369,191 @@ async def pay_by_card(callback: CallbackQuery, state: FSMContext) -> None:
         await state.update_data(order_note=None)
 
 
+@router.callback_query(F.data.startswith("paystars:"))
+async def pay_by_stars(callback: CallbackQuery, state: FSMContext) -> None:
+    try:
+        product_id = int((callback.data or "").split(":", 1)[1])
+    except (IndexError, ValueError):
+        await callback.answer("Товар не найден", show_alert=True)
+        return
+
+    product = await db.get_product(product_id)
+    user = await db.get_user(callback.from_user.id)
+    if not product or not product["is_active"] or not user:
+        await callback.answer("Товар недоступен", show_alert=True)
+        return
+
+    note = None
+    if product["requires_note"]:
+        note = await _customer_note(state)
+        if not note:
+            await callback.answer("Сначала опишите пожелания к сборке", show_alert=True)
+            await _ask_note(
+                callback.bot, callback.message.chat.id, product["id"], state
+            )
+            return
+
+    await callback.answer("Создаю счёт в Stars…")
+    await payments.create_stars_payment(
+        callback.bot, callback.message.chat.id, user, product, note=note
+    )
+    if note:
+        await state.update_data(order_note=None)
+
+
+@router.callback_query(F.data.startswith("paygift:"))
+async def pay_by_gift(callback: CallbackQuery, state: FSMContext) -> None:
+    try:
+        product_id = int((callback.data or "").split(":", 1)[1])
+    except (IndexError, ValueError):
+        await callback.answer("Товар не найден", show_alert=True)
+        return
+
+    product = await db.get_product(product_id)
+    user = await db.get_user(callback.from_user.id)
+    if not product or not product["is_active"] or not user:
+        await callback.answer("Товар недоступен", show_alert=True)
+        return
+
+    note = None
+    if product["requires_note"]:
+        note = await _customer_note(state)
+        if not note:
+            await callback.answer("Сначала опишите пожелания к сборке", show_alert=True)
+            await _ask_note(
+                callback.bot, callback.message.chat.id, product["id"], state
+            )
+            return
+
+    await callback.answer("Создаю заявку на оплату подарком…")
+    await payments.create_gift_payment(
+        callback.bot, callback.message.chat.id, user, product, note=note
+    )
+    if note:
+        await state.update_data(order_note=None)
+
+
+@router.callback_query(F.data.startswith("gift_sent:"))
+async def gift_payment_sent(callback: CallbackQuery) -> None:
+    try:
+        payment_id = int((callback.data or "").split(":", 1)[1])
+    except (IndexError, ValueError):
+        await callback.answer("Счёт не найден", show_alert=True)
+        return
+
+    payment = await db.get_payment(payment_id)
+    if (
+        not payment
+        or payment["user_id"] != callback.from_user.id
+        or payment["provider"] != "gift"
+    ):
+        await callback.answer("Счёт не найден", show_alert=True)
+        return
+    if payment["status"] != "pending":
+        await callback.answer("Этот счёт уже обработан.", show_alert=True)
+        return
+
+    user = await db.get_user(payment["user_id"])
+    name = (user or {}).get("first_name") or callback.from_user.full_name or "Покупатель"
+    username = (user or {}).get("username") or callback.from_user.username
+    title = payment.get("order_title") or f"Заказ #{payment_id}"
+    stars = payments.rub_kopecks_to_stars(int(payment["amount"]))
+    note = (payment.get("note") or "").strip()
+
+    admin_text = (
+        f"{e('balloon')} <b>Заявка на оплату коллекционным подарком #{payment_id}</b>\n\n"
+        f"{e('briefcase')} Покупатель: {user_mention(payment['user_id'], name)} "
+        f"({username_of(username)})\n"
+        f"{e('key')} ID: <code>{payment['user_id']}</code>\n"
+        f"{e('folder')} Товар: <b>{escape(title)}</b>\n"
+        f"{e('coin')} Сумма: <b>{fmt_money(payment['amount'])}</b> (≈ <b>{stars} ⭐</b>)\n"
+        f"{e('clock')} {fmt_dt(now_iso())}"
+    )
+    if note:
+        admin_text += (
+            f"\n\n{e('write')} <b>Пожелания к заказу:</b>\n{escape(truncate(note, 1000))}"
+        )
+    admin_text += (
+        "\n\nПроверьте получение подарка и подтвердите или отклоните оплату:"
+    )
+
+    admin_kb = inline(
+        [
+            ibtn(
+                "Подтвердить оплату подарком",
+                icon="check",
+                style=STYLE_SUCCESS,
+                callback_data=f"gift_ok:{payment_id}",
+            )
+        ],
+        [
+            ibtn(
+                "Отклонить",
+                icon="forbidden",
+                style=STYLE_DANGER,
+                callback_data=f"gift_no:{payment_id}",
+            )
+        ],
+        [
+            ibtn(
+                "Связаться с покупателем",
+                icon="phone",
+                style=STYLE_PRIMARY,
+                callback_data=f"admw:{payment['user_id']}",
+            )
+        ],
+        [ibtn("Открыть чат", icon="plane", url=f"tg://user?id={payment['user_id']}")],
+    )
+    await notifier.notify_admins(callback.bot, admin_text, admin_kb)
+
+    await edit(
+        callback.message,
+        f"{e('clock')} <b>Заявка #{payment_id} отправлена администратору!</b>\n\n"
+        f"{e('folder')} {escape(title)}\n"
+        f"Как только подарок будет проверен, заказ подтвердится автоматически "
+        f"(и сработает автовыдача, если она предусмотрена).",
+        reply_markup=None,
+    )
+    await callback.answer("Заявка отправлена на проверку")
+
+
+@router.pre_checkout_query()
+async def stars_pre_checkout(query: PreCheckoutQuery) -> None:
+    payload = query.invoice_payload or ""
+    if not payload.startswith("pay:"):
+        await query.answer(ok=False, error_message="Некорректный счёт.")
+        return
+    try:
+        payment_id = int(payload.split(":", 1)[1])
+    except ValueError:
+        await query.answer(ok=False, error_message="Счёт не найден.")
+        return
+
+    payment = await db.get_payment(payment_id)
+    if not payment or payment["status"] != "pending":
+        await query.answer(ok=False, error_message="Счёт уже оплачен или отменён.")
+        return
+    await query.answer(ok=True)
+
+
+@router.message(F.successful_payment)
+async def stars_successful_payment(message: Message) -> None:
+    sp = message.successful_payment
+    if not sp:
+        return
+    payload = sp.invoice_payload or ""
+    if not payload.startswith("pay:"):
+        return
+    try:
+        payment_id = int(payload.split(":", 1)[1])
+    except ValueError:
+        return
+
+    if sp.telegram_payment_charge_id:
+        await db.set_payment_provider_id(payment_id, sp.telegram_payment_charge_id)
+    await payments.confirm_payment(message.bot, payment_id)
+
+
 @router.callback_query(F.data.startswith("paybal:"))
 async def pay_by_balance(callback: CallbackQuery, state: FSMContext) -> None:
     try:
@@ -474,15 +688,22 @@ async def cancel_payment(callback: CallbackQuery) -> None:
         await callback.answer("Счёт уже оплачен или отменён.", show_alert=True)
         return
 
-    await edit(
-        callback.message,
+    cancel_text = (
         f"{e('forbidden')} <b>Счёт #{payment_id} отменён</b>\n\n"
-        f"Вы можете вернуться в каталог и оформить заказ заново.",
-        reply_markup=inline(
-            [
-                ibtn("В каталог", icon="cart", style=STYLE_PRIMARY, callback_data="catalog"),
-                ibtn("⬅️ В меню", callback_data="menu"),
-            ]
-        ),
+        f"Вы можете вернуться в каталог и оформить заказ заново."
     )
+    cancel_kb = inline(
+        [
+            ibtn("В каталог", icon="cart", style=STYLE_PRIMARY, callback_data="catalog"),
+            ibtn("⬅️ В меню", callback_data="menu"),
+        ]
+    )
+    if payment and payment.get("provider") == "stars":
+        try:
+            await callback.message.delete()
+        except Exception:
+            pass
+        await send(callback.bot, callback.message.chat.id, cancel_text, reply_markup=cancel_kb)
+    else:
+        await edit(callback.message, cancel_text, reply_markup=cancel_kb)
     await callback.answer("Счёт отменён")
