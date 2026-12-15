@@ -121,6 +121,8 @@ def admin_panel_kb() -> InlineKeyboardMarkup:
               callback_data="admin:promo_new")],
         [ibtn("Промокоды", icon="key", callback_data="admin:promos")],
         [ibtn("Товары", icon="cart", callback_data="admin:products")],
+        [ibtn("Рассылка всем", icon="plane", style=STYLE_PRIMARY,
+              callback_data="admin:broadcast")],
         [ibtn("Статистика", icon="laptop", style=STYLE_PRIMARY,
               callback_data="admin:stats")],
     )
