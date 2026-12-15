@@ -424,6 +424,10 @@ class Database:
         row = await self._fetchone("SELECT COUNT(*) AS c FROM users")
         return int(row["c"]) if row else 0
 
+    async def list_all_user_ids(self) -> list[int]:
+        rows = await self._fetchall("SELECT id FROM users ORDER BY id")
+        return [int(row["id"]) for row in rows]
+
     async def add_balance(self, user_id: int, amount: int) -> None:
         await self._execute(
             "UPDATE users SET balance = balance + ? WHERE id = ?", (amount, user_id)
