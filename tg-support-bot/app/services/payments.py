@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import uuid
 
 import aiohttp
 from aiogram import Bot
+from aiogram.exceptions import TelegramAPIError
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice
 
 from app import notifier
 from app.config import config
@@ -101,6 +104,147 @@ class PaymentService:
             await db.set_discount(user["id"], 0)
 
         return await self._start_payment(bot, chat_id, payment_id)
+
+    def rub_kopecks_to_stars(self, amount_kopecks: int) -> int:
+        """Переводит сумму в копейках в целое число Telegram Stars (минимум 1)."""
+        rub = max(0.0, int(amount_kopecks) / 100.0)
+        rate = config.stars_rub_rate if config.stars_rub_rate > 0 else 2.0
+        return max(1, math.ceil(rub / rate))
+
+    async def create_stars_payment(
+        self,
+        bot: Bot,
+        chat_id: int,
+        user: dict,
+        product: dict,
+        note: str | None = None,
+    ) -> dict | None:
+        discount = int(user.get("discount_percent") or 0)
+        amount = apply_discount(int(product["price"]), discount)
+        stars = self.rub_kopecks_to_stars(amount)
+
+        payment_id = await db.create_payment(
+            user_id=user["id"],
+            kind="product",
+            product_id=product["id"],
+            order_title=product["title"],
+            amount=amount,
+            discount_percent=discount,
+            provider="stars",
+            note=note,
+        )
+        if discount:
+            await db.set_discount(user["id"], 0)
+
+        payment = await db.get_payment(payment_id)
+        if not payment:
+            return None
+
+        title = (product["title"] or "Заказ").strip()[:32] or "Заказ"
+        desc_parts = [f"Счёт #{payment_id} · {product['title']}"]
+        if discount:
+            desc_parts.append(f"Скидка {discount}%")
+        description = " | ".join(desc_parts)[:255]
+
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text=f"Оплатить ⭐ {stars}", pay=True)],
+                [
+                    InlineKeyboardButton(
+                        text="Отменить",
+                        callback_data=f"pcancel:{payment_id}",
+                    )
+                ],
+            ]
+        )
+
+        try:
+            await bot.send_invoice(
+                chat_id=chat_id,
+                title=title,
+                description=description,
+                payload=f"pay:{payment_id}",
+                provider_token="",
+                currency="XTR",
+                prices=[LabeledPrice(label=title, amount=stars)],
+                reply_markup=kb,
+            )
+        except TelegramAPIError as exc:
+            log.exception("Stars: не удалось выставить счёт #%s: %s", payment_id, exc)
+            await self._restore_discount(payment)
+            await db.mark_payment_status(payment_id, "canceled")
+            await send(
+                bot,
+                chat_id,
+                f"{e('forbidden')} Не удалось создать счёт в Telegram Stars.\n"
+                f"Попробуйте другой способ оплаты.",
+            )
+            return None
+        return payment
+
+    async def create_gift_payment(
+        self,
+        bot: Bot,
+        chat_id: int,
+        user: dict,
+        product: dict,
+        note: str | None = None,
+    ) -> dict | None:
+        discount = int(user.get("discount_percent") or 0)
+        amount = apply_discount(int(product["price"]), discount)
+        stars = self.rub_kopecks_to_stars(amount)
+
+        payment_id = await db.create_payment(
+            user_id=user["id"],
+            kind="product",
+            product_id=product["id"],
+            order_title=product["title"],
+            amount=amount,
+            discount_percent=discount,
+            provider="gift",
+            note=note,
+        )
+        if discount:
+            await db.set_discount(user["id"], 0)
+
+        payment = await db.get_payment(payment_id)
+        if not payment:
+            return None
+
+        recipient_line = (
+            f"{e('plane')} Кому отправить подарок: <b>{escape(config.gift_recipient)}</b>\n"
+            if config.gift_recipient
+            else f"{e('plane')} Отправьте подарок администратору магазина.\n"
+        )
+        text = (
+            f"{e('balloon')} <b>Оплата коллекционным подарком · Счёт #{payment_id}</b>\n\n"
+            f"{e('folder')} Товар: <b>{escape(product['title'])}</b>\n"
+            f"{e('coin')} Стоимость: <b>{fmt_money(amount)}</b> (≈ <b>{stars} ⭐</b>)\n\n"
+            f"{recipient_line}"
+            f"{e('idea')} В комментарии к подарку укажите <code>#{payment_id}</code> (если доступно).\n\n"
+            f"После отправки коллекционного подарка нажмите кнопку ниже — "
+            f"администратор проверит получение и подтвердит заказ."
+        )
+        kb = inline(
+            [
+                ibtn(
+                    "Я отправил подарок",
+                    icon="check",
+                    style=STYLE_SUCCESS,
+                    callback_data=f"gift_sent:{payment_id}",
+                )
+            ],
+            [
+                ibtn(
+                    "Отменить",
+                    icon="forbidden",
+                    style=STYLE_DANGER,
+                    callback_data=f"pcancel:{payment_id}",
+                )
+            ],
+        )
+        await send(bot, chat_id, text, reply_markup=kb)
+        return payment
 
     async def create_topup_payment(
         self, bot: Bot, chat_id: int, user: dict, amount: int
